@@ -1,18 +1,24 @@
+# syntax=docker/dockerfile:1
 # Контекст сборки это корень проекта:
 #     docker build -t batek-rs-tg .
+#
+# target/ и реестр cargo живут в кэше BuildKit, а не в слое образа. Иначе
+# каждая правка исходников пересобирала весь крейт: слой target не
+# переиспользуется между сборками. Кэш переживает пересборку, но не
+# `docker builder prune`.
 FROM rust:1-alpine AS builder
 WORKDIR /build
 RUN apk add --no-cache build-base pkgconf
 
-COPY Cargo.toml Cargo.lock* ./
-# Без заглушки cargo не находит цель, а слой зависимостей собирается один раз.
-RUN mkdir -p src && printf 'fn main() {}\n' > src/main.rs \
-    && cargo fetch || true
-RUN cargo build --release || true
-
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-# COPY сохраняет mtime, а заглушка собрана позже; без touch cargo не пересоберёт.
-RUN touch src/main.rs && cargo build --release
+
+# Бинарник копируется из кэша в обычный слой: содержимое cache mount в образ
+# не попадает, поэтому COPY --from следующей стадии его бы не увидел.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked \
+    && cp target/release/batek-rs-tg /build/batek-rs-tg
 
 FROM alpine:3.22
 ARG YTDLP_VERSION=2026.10.26
@@ -30,7 +36,7 @@ RUN apk add --no-cache ca-certificates curl \
 
 WORKDIR /app
 RUN chown batek:batek /app
-COPY --from=builder /build/target/release/batek-rs-tg /usr/local/bin/batek-rs-tg
+COPY --from=builder /build/batek-rs-tg /usr/local/bin/batek-rs-tg
 COPY --chown=batek:batek music/ /app/music/
 COPY --chown=batek:batek fotos/ /app/fotos/
 COPY --chown=batek:batek video/ /app/video/
