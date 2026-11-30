@@ -1926,6 +1926,32 @@ mod tests {
     }
 
     #[test]
+    fn cached_inline_result_follows_meme_kind() {
+        // Inline отдаёт только cached-варианты, и вариант обязан совпадать с
+        // типом мема: фото не должно уехать как документ.
+        let cases = [
+            ("clip", MemeKind::Video, "video"),
+            ("photo", MemeKind::Image, "photo"),
+            ("song", MemeKind::Audio, "audio"),
+        ];
+        for (name, kind, expected) in cases {
+            let meme = Meme {
+                name: name.to_string(),
+                path: PathBuf::from(format!("{name}.bin")),
+                kind,
+            };
+            let result = cached_meme_result("m0", &meme, "file-id");
+            let actual = match result {
+                InlineQueryResult::CachedVideo(_) => "video",
+                InlineQueryResult::CachedPhoto(_) => "photo",
+                InlineQueryResult::CachedAudio(_) => "audio",
+                other => panic!("{name}: неожиданный результат {other:?}"),
+            };
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+
+    #[test]
     fn inline_upload_guard_blocks_duplicate_and_allows_other() {
         let mut in_flight = HashSet::new();
 

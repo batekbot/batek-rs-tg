@@ -1544,6 +1544,24 @@ mod edit_tests {
     }
 
     #[test]
+    fn added_pair_is_visible_to_inline_prefix() {
+        // Inline-поиск идёт по той же таблице, что и чат. Добавленная пара
+        // обязана находиться с префикса, иначе мем не покажется в меню.
+        let mut store = store("inline-prefix");
+        let table = store.add_pair("кресло", "kreslo", "novyi_mem").unwrap();
+
+        for query in ["крес", "kres", "кресло", "kreslo"] {
+            assert_eq!(
+                table.match_keyword_prefix(query).map(|(_, action)| action),
+                Some(KeywordAction::Meme(Cow::Owned("novyi_mem".to_string()))),
+                "{query}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
+    }
+
+    #[test]
     fn alphabet_helpers_match_the_contract() {
         assert!(has_cyrillic_phrase("царь"));
         assert!(!has_cyrillic_phrase("tsar"));
