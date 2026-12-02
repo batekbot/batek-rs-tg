@@ -255,7 +255,7 @@ pub const fn meme(name: &'static str) -> KeywordAction {
 }
 
 /// Одна строка таблицы, разобранная один раз при сборке.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
     /// Фраза как её видит человек и как её показывает панель.
     phrase: String,
@@ -301,20 +301,15 @@ impl KeywordTable {
             entries.push(entry(added.phrase.clone(), action, false));
         }
 
-        // Готовность действия считается по всей таблице: одна добавленная
-        // кириллическая фраза без ASCII не должна срабатывать.
-        let ready: Vec<bool> = entries
+        // Готовность считается по цели, а не по точному варианту действия:
+        // у бомжары встроенная фраза живёт в RandomMeme, а добавленная в
+        // Meme. Сравнение вариантов объявляло добавленную фразу вечно
+        // ждущей пары, хотя пара алфавитов у мема уже есть.
+        let flags: Vec<bool> = entries
             .iter()
-            .map(|entry| {
-                alphabet_pair_ok(
-                    entries
-                        .iter()
-                        .filter(|other| other.action == entry.action)
-                        .map(|other| other.phrase.as_str()),
-                )
-            })
+            .map(|entry| ready(&entries, &entry.needles, &entry.action))
             .collect();
-        for (entry, ready) in entries.iter_mut().zip(ready) {
+        for (entry, ready) in entries.iter_mut().zip(flags) {
             entry.pending = !ready;
         }
 
@@ -423,15 +418,10 @@ impl KeywordTable {
     }
 
     /// Есть ли у действия фразы обоих алфавитов. Встроенная таблица держит
-    /// это правило тестом, а правки из бота проверяются здесь: иначе бот
-    /// принял бы фразу, которая нарушает контракт.
+    /// это правило тестом, а удаление встроенной фразы проверяется здесь.
     pub fn action_has_both_alphabets(&self, action: &KeywordAction) -> bool {
-        alphabet_pair_ok(
-            self.entries
-                .iter()
-                .filter(|entry| &entry.action == action)
-                .map(|entry| entry.phrase.as_str()),
-        )
+        let needles = needles_for_action(action);
+        ready(&self.entries, &needles, action)
     }
 
     /// Фраза с таким ключом, ведущая к другому действию. Одинаковый ключ у
@@ -450,16 +440,47 @@ impl KeywordTable {
     }
 }
 
-fn entry(phrase: String, action: KeywordAction, builtin: bool) -> Entry {
-    let words = normalized_words(&phrase);
-    let key = words.concat();
-    let needles = match &action {
+/// Иглы действия в нормализованном виде. Пусто у `Grandmobile`: файла нет.
+fn needles_for_action(action: &KeywordAction) -> Vec<String> {
+    match action {
         KeywordAction::Grandmobile => Vec::new(),
         KeywordAction::Meme(needle) => vec![meme_key(needle)],
         KeywordAction::RandomMeme(needles) => {
             needles.iter().map(|needle| meme_key(needle)).collect()
         }
-    };
+    }
+}
+
+/// Есть ли у цели фразы обоих алфавитов. Цель это иглы действия: для `Meme`
+/// имя мема, для `RandomMeme` вся группа, для `Grandmobile` только он сам.
+/// Сравниваются иглы, а не вариант enum, иначе встроенная группа и
+/// добавленная фраза к тому же мему считаются разными действиями.
+fn ready(entries: &[Entry], needles: &[String], action: &KeywordAction) -> bool {
+    if needles.is_empty() {
+        return alphabet_pair_ok(
+            entries
+                .iter()
+                .filter(|other| &other.action == action)
+                .map(|other| other.phrase.as_str()),
+        );
+    }
+    alphabet_pair_ok(
+        entries
+            .iter()
+            .filter(|other| {
+                other
+                    .needles
+                    .iter()
+                    .any(|needle| needles.iter().any(|target| keys_cover(needle, target)))
+            })
+            .map(|other| other.phrase.as_str()),
+    )
+}
+
+fn entry(phrase: String, action: KeywordAction, builtin: bool) -> Entry {
+    let words = normalized_words(&phrase);
+    let key = words.concat();
+    let needles = needles_for_action(&action);
     Entry {
         phrase,
         words,
@@ -544,6 +565,19 @@ pub fn alphabet_pair_ok<'a>(phrases: impl Iterator<Item = &'a str>) -> bool {
     false
 }
 
+/// Есть ли во фразе кириллица. Мастер панели требует её на первом шаге.
+pub fn has_cyrillic_phrase(phrase: &str) -> bool {
+    phrase
+        .chars()
+        .any(|ch| ch.is_alphabetic() && !ch.is_ascii())
+}
+
+/// Фраза целиком из ASCII: латиница, транслит или цифры. Это второй шаг
+/// мастера, и по контракту он обязателен.
+pub fn is_ascii_phrase(phrase: &str) -> bool {
+    !phrase.is_empty() && phrase.is_ascii()
+}
+
 /// Хранилище правок: файл плюс текущее содержимое. Мутации сначала пишут
 /// файл, потом меняют память: если диск недоступен, панель честно скажет об
 /// ошибке, а таблица останется прежней.
@@ -567,27 +601,44 @@ impl KeywordStore {
         KeywordTable::build(&self.edits)
     }
 
-    /// Добавляет фразу к мему. Проверки: фраза валидна, дубля по
-    /// нормализованному ключу нет, у действия остаются оба алфавита.
-    pub fn add(&mut self, phrase: &str, meme_name: &str) -> Result<KeywordTable, String> {
-        let phrase = validate_phrase(phrase)?;
+    /// Добавляет пару фраз одной записью: кириллица и латиница. Мастер
+    /// панели собирает пару до сохранения, поэтому действие включается
+    /// сразу и не бывает состояния «ждёт пары».
+    pub fn add_pair(
+        &mut self,
+        cyrillic: &str,
+        ascii: &str,
+        meme_name: &str,
+    ) -> Result<KeywordTable, String> {
+        let cyrillic = validate_phrase(cyrillic)?;
+        let ascii = validate_phrase(ascii)?;
+        if !has_cyrillic_phrase(&cyrillic) {
+            return Err("Первое слово должно быть кириллицей.".to_string());
+        }
+        if !is_ascii_phrase(&ascii) {
+            return Err("Второе слово должно быть латиницей или транслитом.".to_string());
+        }
         if meme_name.trim().is_empty() {
             return Err("Не указан мем.".to_string());
         }
 
-        let mut next = self.edits.clone();
-        next.added.push(AddedPhrase {
-            phrase: phrase.clone(),
-            meme: meme_name.to_string(),
-        });
-        let table = KeywordTable::build(&next);
-
-        let key = normalized_words(&phrase).concat();
         let action = KeywordAction::Meme(Cow::Owned(meme_name.to_string()));
-        if let Some(occupied) = table.conflicting_phrase(&key, &action) {
-            return Err(format!(
-                "Фраза '{phrase}' уже занята другой реакцией: '{occupied}'."
-            ));
+        let mut next = self.edits.clone();
+        for phrase in [&cyrillic, &ascii] {
+            next.added.push(AddedPhrase {
+                phrase: phrase.clone(),
+                meme: meme_name.to_string(),
+            });
+        }
+
+        let table = KeywordTable::build(&next);
+        for phrase in [&cyrillic, &ascii] {
+            let key = normalized_words(phrase).concat();
+            if let Some(occupied) = table.conflicting_phrase(&key, &action) {
+                return Err(format!(
+                    "Фраза '{phrase}' уже занята другой реакцией: '{occupied}'."
+                ));
+            }
         }
 
         self.commit(next)?;
@@ -614,14 +665,19 @@ impl KeywordStore {
             return Err(format!("Фразы '{phrase}' нет в таблице."));
         }
 
-        let table = KeywordTable::build(&next);
-        let action = self
+        // Защищается только встроенная фраза: её исходник в коде, и молча
+        // выключить целое действие нельзя. Добавленную фразу можно убрать
+        // всегда: если пара алфавитов распадётся, действие просто станет
+        // pending и перестанет срабатывать, а не сломает таблицу.
+        let builtin_action = self
             .table()
             .entries
             .iter()
             .find(|entry| entry.phrase == phrase)
+            .filter(|entry| entry.builtin)
             .map(|entry| entry.action.clone());
-        if let Some(action) = action {
+        let table = KeywordTable::build(&next);
+        if let Some(action) = builtin_action {
             if !table.action_has_both_alphabets(&action) {
                 return Err(format!(
                     "После удаления '{phrase}' у действия не останется фразы \
@@ -1349,11 +1405,16 @@ mod edit_tests {
 
     #[test]
     fn incomplete_pair_is_saved_but_waits_for_the_second_alphabet() {
-        let mut store = store("pair-add");
-
-        // Первая фраза только кириллицей принимается, но не срабатывает:
-        // у действия ещё нет ASCII-фразы.
-        let table = store.add("слово", "novyi_mem").unwrap();
+        // Так выглядят старые правки: одна фраза без второй. Таблица их
+        // принимает, но матчер пропускает до появления пары.
+        let one = KeywordEdits {
+            added: vec![AddedPhrase {
+                phrase: "слово".to_string(),
+                meme: "novyi_mem".to_string(),
+            }],
+            disabled: Vec::new(),
+        };
+        let table = KeywordTable::build(&one);
         assert_eq!(
             table.match_keyword("слово"),
             None,
@@ -1368,24 +1429,26 @@ mod edit_tests {
         );
 
         // Вторая фраза складывает пару, и обе начинают срабатывать.
-        let table = store.add("slovo", "novyi_mem").unwrap();
-        assert_eq!(
-            table.match_keyword("слово").map(|(_, action)| action),
-            Some(KeywordAction::Meme(Cow::Owned("novyi_mem".to_string())))
-        );
-        assert_eq!(
-            table.match_keyword("slovo").map(|(_, action)| action),
-            Some(KeywordAction::Meme(Cow::Owned("novyi_mem".to_string())))
-        );
-
-        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
+        let mut two = one.clone();
+        two.added.push(AddedPhrase {
+            phrase: "slovo".to_string(),
+            meme: "novyi_mem".to_string(),
+        });
+        let table = KeywordTable::build(&two);
+        for word in ["слово", "slovo"] {
+            assert_eq!(
+                table.match_keyword(word).map(|(_, action)| action),
+                Some(KeywordAction::Meme(Cow::Owned("novyi_mem".to_string()))),
+                "{word}"
+            );
+        }
     }
 
     #[test]
     fn duplicate_phrase_is_refused() {
         let mut store = store("duplicate");
         // «бомжара» уже во встроенной таблице: дубль по ключу не нужен.
-        let err = store.add("бомжара", "baza").unwrap_err();
+        let err = store.add_pair("бомжара", "bomzharax", "baza").unwrap_err();
         assert!(err.contains("занята"), "{err}");
         assert!(
             store.edits().added.is_empty(),
@@ -1420,8 +1483,7 @@ mod edit_tests {
             let mut store = KeywordStore::load(path.clone());
             // У baza уже есть оба алфавита, поэтому добавление не делает
             // действие неполным.
-            store.add("тестовое", "baza").unwrap();
-            store.add("testovoe", "baza").unwrap();
+            store.add_pair("тестовое", "testovoe", "baza").unwrap();
         }
 
         let mut reloaded = KeywordStore::load(path.clone());
@@ -1441,6 +1503,115 @@ mod edit_tests {
         assert_eq!(KeywordStore::load(path.clone()).edits().added.len(), 0);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn pair_is_saved_at_once_and_activates_new_meme() {
+        // Мастер панели: кириллица и латиница одной записью. Новый мем без
+        // встроенных алиасов обязан начать срабатывать сразу.
+        let mut store = store("pair-wizard");
+        let table = store.add_pair("кресло", "kreslo", "novyi_mem").unwrap();
+
+        for word in ["кресло", "kreslo"] {
+            assert_eq!(
+                table.match_keyword(word).map(|(_, action)| action),
+                Some(KeywordAction::Meme(Cow::Owned("novyi_mem".to_string()))),
+                "{word}"
+            );
+        }
+        assert!(
+            table
+                .phrase_sources_for_name("novyi_mem")
+                .iter()
+                .all(|(_, _, pending)| !*pending),
+            "пара осталась в ожидании"
+        );
+
+        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
+    }
+
+    #[test]
+    fn pair_wizard_rejects_wrong_alphabets() {
+        let mut store = store("pair-wizard-order");
+        assert!(store.add_pair("kreslo", "кресло", "m").is_err());
+        assert!(store.add_pair("кресло", "кресло2", "m").is_err());
+        assert!(store.add_pair("", "kreslo", "m").is_err());
+        assert!(store.add_pair("кресло", "", "m").is_err());
+        // Ничего не записалось после отказов.
+        assert!(store.edits().added.is_empty());
+
+        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
+    }
+
+    #[test]
+    fn added_pair_is_visible_to_inline_prefix() {
+        // Inline-поиск идёт по той же таблице, что и чат. Добавленная пара
+        // обязана находиться с префикса, иначе мем не покажется в меню.
+        let mut store = store("inline-prefix");
+        let table = store.add_pair("кресло", "kreslo", "novyi_mem").unwrap();
+
+        for query in ["крес", "kres", "кресло", "kreslo"] {
+            assert_eq!(
+                table.match_keyword_prefix(query).map(|(_, action)| action),
+                Some(KeywordAction::Meme(Cow::Owned("novyi_mem".to_string()))),
+                "{query}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
+    }
+
+    #[test]
+    fn alphabet_helpers_match_the_contract() {
+        assert!(has_cyrillic_phrase("царь"));
+        assert!(!has_cyrillic_phrase("tsar"));
+        assert!(is_ascii_phrase("tsar"));
+        assert!(is_ascii_phrase("320"));
+        assert!(!is_ascii_phrase("царь"));
+        assert!(!is_ascii_phrase(""));
+    }
+
+    #[test]
+    fn added_phrase_can_be_removed_without_pair_breakage() {
+        // Добавленную фразу накрытого мема можно убрать: встроенная пара
+        // алфавитов остаётся, действие не ломается.
+        let mut store = store("remove-added");
+        store.add_pair("царь", "tsar", "bomjara1").unwrap();
+        let table = store.remove("царь").unwrap();
+
+        assert_eq!(table.match_keyword("царь"), None);
+        assert_eq!(
+            table.match_keyword("бомжара").map(|(_, action)| action),
+            Some(KeywordAction::RandomMeme(&["bomjara", "bomjaro"]))
+        );
+
+        let _ = std::fs::remove_dir_all(store.path.parent().unwrap());
+    }
+
+    #[test]
+    fn added_phrase_fires_for_meme_covered_by_builtin_aliases() {
+        // Случай из жизни: к бомжаре добавляют «царь» через панель. Мем уже
+        // покрыт встроенной группой RandomMeme, поэтому пара алфавитов у него
+        // есть, и новая фраза обязана срабатывать сразу, без второй фразы.
+        let edits = KeywordEdits {
+            added: vec![AddedPhrase {
+                phrase: "царь".to_string(),
+                meme: "bomjara1".to_string(),
+            }],
+            disabled: Vec::new(),
+        };
+        let table = KeywordTable::build(&edits);
+
+        assert_eq!(
+            table.match_keyword("царь").map(|(_, action)| action),
+            Some(KeywordAction::Meme(Cow::Owned("bomjara1".to_string()))),
+            "добавленная фраза не срабатывает"
+        );
+        // Уже существующие алиасы не сломались.
+        assert_eq!(
+            table.match_keyword("бомжара").map(|(_, action)| action),
+            Some(KeywordAction::RandomMeme(&["bomjara", "bomjaro"]))
+        );
     }
 
     #[test]

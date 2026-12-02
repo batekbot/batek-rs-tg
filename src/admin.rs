@@ -59,8 +59,10 @@ const REDEEM_ATTEMPTS: u32 = 10;
 /// Что панель ждёт от пользователя следующим сообщением.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pending {
-    /// Фраза для мема с таким именем.
-    AddKeyword { meme: String },
+    /// Шаг 1 мастера: слово кириллицей для мема.
+    AwaitCyrillic { meme: String },
+    /// Шаг 2 мастера: латиница или транслит для того же мема.
+    AwaitAscii { meme: String, cyrillic: String },
     /// Числовой id или @username нового модератора.
     AddModerator,
     /// Ждём файл: видео, фото, аудио или документ из списка расширений.
@@ -356,7 +358,7 @@ pub async fn on_callback(bot: &Bot, query: &CallbackQuery, data: &TgData) -> boo
             data.panels.set(
                 chat.0,
                 user,
-                Pending::AddKeyword {
+                Pending::AwaitCyrillic {
                     meme: meme.name.clone(),
                 },
             );
@@ -364,7 +366,8 @@ pub async fn on_callback(bot: &Bot, query: &CallbackQuery, data: &TgData) -> boo
             bot.send_message(
                 chat,
                 append_hint(format!(
-                    "Фраза для мема '{}'.\nПришли одним сообщением. Любая команда отменит ввод.",
+                    "Шаг 1 из 2. Слово кириллицей для мема '{}'.\n\
+                     На шаге 2 попрошу то же слово латиницей или транслитом.",
                     display_name(&meme.name)
                 )),
             )
@@ -422,8 +425,7 @@ pub async fn on_callback(bot: &Bot, query: &CallbackQuery, data: &TgData) -> boo
             let _ = bot.answer_callback_query(query.id.clone()).await;
             bot.send_message(
                 chat,
-                "Пришли числовой id или @username нового модератора.\n\
-                 Любая команда отменит ввод.",
+                append_hint("Пришли числовой id или @username нового модератора.".to_string()),
             )
             .await
             .ok();
@@ -607,13 +609,12 @@ pub async fn handle_input(bot: &Bot, msg: &Message, data: &TgData, pending: Pend
                 }
             }
         }
-        Pending::AddKeyword { meme } => {
+        Pending::AwaitCyrillic { meme } => {
             let Some(user) = user else { return Ok(()) };
             let Some(text) = text else {
-                // Сообщение без текста не должно молча терять ожидание.
                 data.panels
-                    .set(chat_id, user, Pending::AddKeyword { meme: meme.clone() });
-                bot.send_message(chat, "Жду фразу текстом. /cancel отменяет ввод.")
+                    .set(chat_id, user, Pending::AwaitCyrillic { meme: meme.clone() });
+                bot.send_message(chat, "Жду слово кириллицей. /cancel отменяет ввод.")
                     .await?;
                 return Ok(());
             };
@@ -625,42 +626,113 @@ pub async fn handle_input(bot: &Bot, msg: &Message, data: &TgData, pending: Pend
                 bot.send_message(chat, "Прав нет.").await?;
                 return Ok(());
             }
-            let result = data.keyword_store.lock().await.add(text, &meme);
+            let phrase = text.trim();
+            if !crate::keywords::has_cyrillic_phrase(phrase) {
+                data.panels
+                    .set(chat_id, user, Pending::AwaitCyrillic { meme: meme.clone() });
+                bot.send_message(
+                    chat,
+                    "Первое слово должно быть кириллицей. Пришли его ещё раз.",
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let cyrillic = phrase.to_string();
+            data.panels.set(
+                chat_id,
+                user,
+                Pending::AwaitAscii {
+                    meme: meme.clone(),
+                    cyrillic: cyrillic.clone(),
+                },
+            );
+            bot.send_message(
+                chat,
+                format!(
+                    "Шаг 2 из 2. Теперь то же слово латиницей или транслитом.\n\
+                     Кириллица уже принята: '{cyrillic}'."
+                ),
+            )
+            .await?;
+        }
+        Pending::AwaitAscii { meme, cyrillic } => {
+            let Some(user) = user else { return Ok(()) };
+            let Some(text) = text else {
+                data.panels.set(
+                    chat_id,
+                    user,
+                    Pending::AwaitAscii {
+                        meme: meme.clone(),
+                        cyrillic: cyrillic.clone(),
+                    },
+                );
+                bot.send_message(chat, "Жду слово латиницей. /cancel отменяет ввод.")
+                    .await?;
+                return Ok(());
+            };
+            if !data
+                .access
+                .role(user)
+                .is_some_and(|role| role.can(Capability::ManageKeywords))
+            {
+                bot.send_message(chat, "Прав нет.").await?;
+                return Ok(());
+            }
+            let ascii = text.trim();
+            if !crate::keywords::is_ascii_phrase(ascii) {
+                data.panels.set(
+                    chat_id,
+                    user,
+                    Pending::AwaitAscii {
+                        meme: meme.clone(),
+                        cyrillic: cyrillic.clone(),
+                    },
+                );
+                bot.send_message(
+                    chat,
+                    "Второе слово должно быть латиницей, транслитом или цифрами. Пришли его ещё раз.",
+                )
+                .await?;
+                return Ok(());
+            }
+
+            // Пара сохраняется одной записью, поэтому промежуточного
+            // состояния «ждёт пары» больше нет.
+            let result = data
+                .keyword_store
+                .lock()
+                .await
+                .add_pair(&cyrillic, ascii, &meme);
             match result {
                 Ok(table) => {
-                    let ready = {
-                        let sources = table.phrase_sources_for_name(&meme);
-                        crate::keywords::alphabet_pair_ok(
-                            sources.iter().map(|(phrase, _, _)| *phrase),
-                        )
-                    };
                     *data.keywords.write().await = table;
-                    let note = if ready {
-                        format!("Добавлено к '{}'.", display_name(&meme))
-                    } else {
+                    bot.send_message(
+                        chat,
                         format!(
-                            "Добавлено к '{}', но фраза не сработает: у мема нет \
-                             фразы на втором алфавите. Добавь кириллицу и латиницу.",
+                            "Добавлено к '{}': '{cyrillic}' и '{ascii}'.",
                             display_name(&meme)
-                        )
-                    };
-                    bot.send_message(chat, note).await?;
+                        ),
+                    )
+                    .await?;
                 }
                 Err(e) => {
-                    bot.send_message(chat, e).await?;
+                    // Пару не сохранили: кириллицу не теряем, ждём другую
+                    // латиницу, чтобы не начинать заново.
+                    data.panels.set(
+                        chat_id,
+                        user,
+                        Pending::AwaitAscii {
+                            meme: meme.clone(),
+                            cyrillic: cyrillic.clone(),
+                        },
+                    );
+                    bot.send_message(chat, format!("{e}\nПришли другое слово латиницей."))
+                        .await?;
                     return Ok(());
                 }
             }
-            // Сразу перерисовываем карточку: видно, что фраза рядом с
-            // остальными. Карточка с предпросмотром это файл, поэтому она
-            // отправляется заново, а старая удаляется.
-            let memes = data.memes().await;
-            if let Some(index) = memes.items().iter().position(|item| item.name == meme) {
-                let old = data.panels.card(chat_id);
-                if let Err(e) = render_card(bot, chat, old, data, index).await {
-                    debug!("admin: карточка после добавления не отправлена: {e}");
-                }
-            }
+            refresh_card_after_edit(bot, chat, chat_id, data, &meme).await;
         }
         Pending::AddModerator => {
             let Some(user) = user else { return Ok(()) };
@@ -849,15 +921,15 @@ async fn save_upload(
     data.panels.set(
         chat.0,
         sender,
-        Pending::AddKeyword {
+        Pending::AwaitCyrillic {
             meme: stem.to_string(),
         },
     );
     bot.send_message(
         chat,
         format!(
-            "Сохранено: {file_name}.\nПришли первую фразу для мема. Нужны оба \
-             алфавита: кириллица и латиница или транслит."
+            "Сохранено: {file_name}.\nШаг 1 из 2. Пришли слово кириллицей.\n\
+             Шаг 2 это то же слово латиницей или транслитом."
         ),
     )
     .await?;
@@ -1088,6 +1160,17 @@ pub fn card_view(
     )]);
 
     Some((text, InlineKeyboardMarkup::new(rows)))
+}
+
+/// Перерисовывает карточку мема после правки, если она открыта.
+async fn refresh_card_after_edit(bot: &Bot, chat: ChatId, chat_id: i64, data: &TgData, meme: &str) {
+    let memes = data.memes().await;
+    if let Some(index) = memes.items().iter().position(|item| item.name == meme) {
+        let old = data.panels.card(chat_id);
+        if let Err(e) = render_card(bot, chat, old, data, index).await {
+            debug!("admin: карточка после правки не отправлена: {e}");
+        }
+    }
 }
 
 /// Удаляет старый экран панели, если он был. Сообщение могли уже удалить
@@ -1484,8 +1567,7 @@ mod tests {
 
         let path = root.join("data/keywords.json");
         let mut store = crate::keywords::KeywordStore::load(path.clone());
-        store.add("кресло", "кресло").unwrap();
-        let table = store.add("kreslo", "кресло").unwrap();
+        let table = store.add_pair("кресло", "kreslo", "кресло").unwrap();
 
         let (_, action) = table.match_keyword("кресло").expect("фраза не сработала");
         let needle = match action {
