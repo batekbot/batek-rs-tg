@@ -29,10 +29,16 @@ jobs:
           HOST="${GITHUB_SERVER_URL#*://}"
           AUTH="$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 | tr -d '\n')"
           git init -q .
-          git config --local http.extraHeader "Authorization: Basic ${AUTH}"
-          git remote add origin "${SCHEME}://${HOST}/${GITHUB_REPOSITORY}.git"
-          git fetch -q --depth 1 origin "${GITHUB_REF}"
-          git checkout -q FETCH_HEAD
+          export GIT_TERMINAL_PROMPT=0
+          # Каталог задачи принадлежит пользователю раннера, а контейнер
+          # работает от root: без этой строки git считает репозиторий чужим
+          # и отказывается даже от git config --local.
+          git config --global --add safe.directory "$PWD"
+          # Токен идёт заголовком, а не в адресе: он не попадает ни в
+          # .git/config, ни в вывод команд.
+          git -c http.extraHeader="Authorization: Basic ${AUTH}" \
+            fetch -q --depth 1 "${SCHEME}://${HOST}/${GITHUB_REPOSITORY}.git" "${GITHUB_REF}"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
 
       # Компоненты не входят в базовый образ, а fmt и clippy нужны.
       - name: rust components
