@@ -106,6 +106,19 @@ git push origin main --tags
 `AGENTS.md`, собирает образ, пушит его в реестр Gitea под тегом `v0.2.0` и
 `sha-<7>`, и создаёт релиз в Gitea. В деплое пин идёт на `sha-<7>`.
 
+Копия на github.com:
+
+```bash
+git remote add github https://github.com/batekbot/batek-rs-tg.git
+git push github dev main
+```
+
+`.github/workflows/ci.yml` это зеркало `.gitea/workflows/ci.yml`: те же
+четыре команды, тот же образ `rust:1-bookworm`, тот же checkout обычным git.
+Оба файла меняются одной правкой: копия, которая отстала, пропустит то, что
+ловит Gitea. Релиз на github.com не дублируется: образ и запись релиза
+остаются в Gitea.
+
 Что нужно один раз настроить:
 
 1. Раннер Gitea Actions. Воротам нужен образ `rust:1-bookworm`, сборке
