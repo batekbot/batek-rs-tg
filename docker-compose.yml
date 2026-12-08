@@ -27,6 +27,9 @@ services:
         max-file: "3"
     env_file:
       - .env
+    environment:
+      # Необязательный файл cookies для yt-dlp (YouTube/Instagram на жёстких IP).
+      YTDLP_COOKIES_FILE: ${YTDLP_COOKIES_FILE:-}
     volumes:
       # Кэш YouTube и медиа из /app. При первом создании том наполняется
       # образом, поэтому после обновления файлов том нужно пересоздать.

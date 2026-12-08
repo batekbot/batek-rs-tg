@@ -21,10 +21,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp target/release/batek-rs-tg /build/batek-rs-tg
 
 FROM alpine:3.22
-ARG YTDLP_VERSION=2026.10.26
+ARG YTDLP_VERSION=2026.12.06
 # Контрольная сумма конкретного релиза: без неё подменённый бинарник на
 # GitHub или в зеркале попадёт в образ молча.
-ARG YTDLP_SHA256=e97a4dd919221d233e7720e18fa3f66db60fbd1d8c0846bf6deb8e88e04475a8
+ARG YTDLP_SHA256=de21a46c4d117fcf3f5385772a25e906923718a0d9540a5826abb8c77eeead80
 RUN apk add --no-cache ca-certificates curl \
     && curl --proto '=https' --tlsv1.2 --http1.1 --retry 3 --retry-delay 2 \
        --retry-all-errors -fsSL -o /usr/local/bin/yt-dlp \

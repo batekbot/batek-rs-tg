@@ -1,6 +1,6 @@
 //! Скачивание видео по ссылке из Telegram.
 //!
-//! Поддерживаются TikTok и YouTube (shorts, обычные видео, live, youtu.be).
+//! Поддерживаются TikTok, YouTube, Instagram (reels/post/tv) и X/Twitter.
 //! Загрузка идёт через `yt-dlp`: это та же внешняя зависимость, что и у
 //! кэша YouTube. Бот не тянет отдельный HTTP-клиент и не разбирает страницы
 //! сам: yt-dlp уже знает про форматы, подписи и редиректы этих площадок.
@@ -62,7 +62,7 @@ pub fn extract_supported_url(text: &str) -> Option<&str> {
     }
 }
 
-/// Поддерживаемая ссылка на TikTok или YouTube.
+/// Поддерживаемая ссылка на видео-платформу.
 pub fn is_supported_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
@@ -90,6 +90,15 @@ pub fn is_supported_url(url: &str) -> bool {
     if is_youtube_host(&host) {
         return is_youtube_video_path(rest);
     }
+    if is_instagram_host(&host) {
+        return is_instagram_video_path(rest);
+    }
+    if is_twitter_host(&host) {
+        return is_twitter_video_path(rest);
+    }
+    if is_soundcloud_host(&host) {
+        return is_soundcloud_path(rest);
+    }
     false
 }
 
@@ -102,6 +111,31 @@ fn is_tiktok_host(host: &str) -> bool {
 
 fn is_youtube_host(host: &str) -> bool {
     host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com")
+}
+
+fn is_instagram_host(host: &str) -> bool {
+    host == "instagram.com" || host.ends_with(".instagram.com")
+}
+
+fn is_twitter_host(host: &str) -> bool {
+    host == "x.com"
+        || host == "twitter.com"
+        || host == "mobile.twitter.com"
+        || host == "fxtwitter.com"
+        || host == "vxtwitter.com"
+        || host == "fixupx.com"
+        || host.ends_with(".x.com")
+        || host.ends_with(".twitter.com")
+        || host.ends_with(".fxtwitter.com")
+        || host.ends_with(".vxtwitter.com")
+        || host.ends_with(".fixupx.com")
+}
+
+fn is_soundcloud_host(host: &str) -> bool {
+    host == "soundcloud.com"
+        || host == "m.soundcloud.com"
+        || host == "on.soundcloud.com"
+        || host.ends_with(".soundcloud.com")
 }
 
 fn is_tiktok_video_path(rest: &str) -> bool {
@@ -148,6 +182,58 @@ fn is_youtube_video_path(rest: &str) -> bool {
     false
 }
 
+fn is_instagram_video_path(rest: &str) -> bool {
+    let path = match rest.split_once('/') {
+        Some((_, path)) => path,
+        None => return false,
+    };
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+    let lower = path.to_ascii_lowercase();
+    for prefix in ["reel/", "reels/", "p/", "tv/"] {
+        if lower.starts_with(prefix) && lower.len() > prefix.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_twitter_video_path(rest: &str) -> bool {
+    let path = match rest.split_once('/') {
+        Some((_, path)) => path,
+        None => return false,
+    };
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+    let parts: Vec<&str> = path.split('/').collect();
+    // /<user>/status/<id> или /i/status/<id>
+    parts.len() >= 3 && parts[1].eq_ignore_ascii_case("status") && !parts[2].is_empty()
+}
+
+fn is_soundcloud_path(rest: &str) -> bool {
+    let path = match rest.split_once('/') {
+        Some((_, path)) => path,
+        None => return false,
+    };
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+    let lower = path.to_ascii_lowercase();
+    !lower.is_empty()
+        && !matches!(
+            lower.as_str(),
+            "discover" | "stream" | "upload" | "you" | "search" | "charts" | "pages" | "settings"
+        )
+}
+
 fn has_query_param(rest: &str, name: &str) -> bool {
     let query = rest.split_once('?').map(|(_, q)| q).unwrap_or("");
     let query = query.split('#').next().unwrap_or("");
@@ -176,10 +262,15 @@ pub async fn download_video(url: &str) -> anyhow::Result<DownloadedVideo> {
             "--no-progress",
             "--socket-timeout",
             "30",
+            // YouTube на части серверных IP требует подтверждение "not a bot".
+            // android иногда проходит, web_safari как запасной. Для остальных
+            // площадок extractor-arg не мешает.
+            "--extractor-args",
+            "youtube:player_client=android,web_safari",
+            // Видео-площадки: предпочитаем mp4. SoundCloud/аудио: берём лучший
+            // доступный аудио/контейнер, без принудительного mp4-видео.
             "-f",
-            "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-            "--merge-output-format",
-            "mp4",
+            "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/bestaudio/best",
             "-o",
         ])
         .arg(&out_tpl)
@@ -194,7 +285,7 @@ pub async fn download_video(url: &str) -> anyhow::Result<DownloadedVideo> {
     for (key, value) in ytdlp_env() {
         command.env(key, value);
     }
-
+    apply_cookies_arg(&mut command);
     let child = command.spawn().context("yt-dlp не запущен")?;
     let output = match tokio::time::timeout(DOWNLOAD_TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(output)) => output,
@@ -277,6 +368,25 @@ fn last_line(s: &str) -> &str {
         .unwrap_or("<нет вывода>")
 }
 
+/// Опциональные cookies для yt-dlp. Нужны для площадок, которые режут
+/// серверные IP (YouTube "not a bot") или требуют вход (часть Instagram).
+/// Путь задаётся через YTDLP_COOKIES_FILE; файл не читается ботом и не
+/// логируется, только передаётся yt-dlp.
+fn apply_cookies_arg(command: &mut Command) {
+    let Some(path) = std::env::var_os("YTDLP_COOKIES_FILE") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    let p = PathBuf::from(&path);
+    if p.is_file() {
+        command.arg("--cookies").arg(p);
+    } else {
+        warn!("YTDLP_COOKIES_FILE задан, но файла нет: {}", p.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +404,46 @@ mod tests {
         for url in ok {
             assert!(is_supported_url(url), "должна поддерживаться: {url}");
             assert_eq!(extract_supported_url(url), Some(url));
+        }
+    }
+
+    #[test]
+    fn recognizes_supported_instagram_links() {
+        let ok = [
+            "https://www.instagram.com/reel/C8QkQYyNQk2/",
+            "https://instagram.com/reels/C8QkQYyNQk2/",
+            "https://www.instagram.com/p/C8QkQYyNQk2/",
+            "https://www.instagram.com/tv/C8QkQYyNQk2/",
+        ];
+        for url in ok {
+            assert!(is_supported_url(url), "должна поддерживаться: {url}");
+        }
+    }
+
+    #[test]
+    fn recognizes_supported_soundcloud_links() {
+        let ok = [
+            "https://soundcloud.com/artist/track",
+            "https://on.soundcloud.com/AbCdE12345",
+            "https://m.soundcloud.com/artist/track?in=artist/sets/name",
+        ];
+        for url in ok {
+            assert!(is_supported_url(url), "должна поддерживаться: {url}");
+        }
+    }
+
+    #[test]
+    fn recognizes_supported_twitter_links() {
+        let ok = [
+            "https://x.com/user/status/1234567890123456789",
+            "https://twitter.com/user/status/1234567890123456789",
+            "https://mobile.twitter.com/user/status/1234567890123456789?s=20",
+            "https://x.com/i/status/1234567890123456789",
+            "https://vxtwitter.com/user/status/1234567890123456789",
+            "https://fxtwitter.com/user/status/1234567890123456789",
+        ];
+        for url in ok {
+            assert!(is_supported_url(url), "должна поддерживаться: {url}");
         }
     }
 
@@ -328,6 +478,10 @@ mod tests {
             "https://youtu.be/",
             "https://tiktok.com/",
             "https://www.youtube.com/shorts/",
+            "https://instagram.com/",
+            "https://www.instagram.com/stories/user/123/",
+            "https://x.com/home",
+            "https://twitter.com/user",
             "https://evil.com/https://youtube.com/watch?v=dQw4w9WgXcQ",
         ];
         for url in bad {

@@ -234,7 +234,7 @@ fn telegram_commands() -> Vec<BotCommand> {
         BotCommand::new("timur", "ЗАЧЕМ Я ПОМЕНЯЛ ЕЕ НА ЭТО НА ЧЕРНОБЕЛОЕ"),
         BotCommand::new("victorovich", "В СТАРОМ ПАРКЕ ПАХНЕТ ХВОЙНОЙ ТИШИНОЙ"),
         BotCommand::new("meme", "случайный мем из video/, fotos/ или music/"),
-        BotCommand::new("dl", "скачать видео по ссылке из TikTok или YouTube"),
+        BotCommand::new("dl", "скачать видео по ссылке"),
         // /triggers здесь нет: отладочная команда, скрыта от списка,
         // работает только для пользователя из TG_DEBUG_USER_ID.
         BotCommand::new("batekfetch", "ЭЭЭФЕТЧИ"),
@@ -1115,7 +1115,7 @@ async fn download_command(bot: &Bot, msg: &Message, args: &str) -> TgResult {
     if !crate::download::is_supported_url(url) {
         bot.send_message(
             msg.chat.id,
-            "Поддерживаются только ссылки TikTok и YouTube (shorts, видео, live).",
+            "Поддерживаются ссылки TikTok, YouTube, Instagram (Reels), X/Twitter и SoundCloud.",
         )
         .reply_parameters(ReplyParameters::new(msg.id))
         .await?;
@@ -1141,15 +1141,32 @@ async fn download_url(bot: &Bot, msg: &Message, url: &str) -> TgResult {
                 dl.cleanup().await;
                 return Ok(());
             }
-            let result = bot
-                .send_video(msg.chat.id, InputFile::file(&dl.path))
-                .reply_parameters(ReplyParameters::new(msg.id))
-                .await;
+            let ext = dl
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_audio = matches!(
+                ext.as_str(),
+                "mp3" | "m4a" | "ogg" | "opus" | "wav" | "flac"
+            );
+            let result = if is_audio {
+                bot.send_audio(msg.chat.id, InputFile::file(&dl.path))
+                    .reply_parameters(ReplyParameters::new(msg.id))
+                    .await
+                    .map(|_| ())
+            } else {
+                bot.send_video(msg.chat.id, InputFile::file(&dl.path))
+                    .reply_parameters(ReplyParameters::new(msg.id))
+                    .await
+                    .map(|_| ())
+            };
             let _ = bot.delete_message(msg.chat.id, status.id).await;
             dl.cleanup().await;
             if let Err(e) = result {
-                error!("Telegram: не удалось отправить скачанное видео: {e}");
-                bot.send_message(msg.chat.id, "❌ Не удалось отправить видео.")
+                error!("Telegram: не удалось отправить скачанный файл: {e}");
+                bot.send_message(msg.chat.id, "❌ Не удалось отправить файл.")
                     .reply_parameters(ReplyParameters::new(msg.id))
                     .await?;
             }
@@ -1158,8 +1175,11 @@ async fn download_url(bot: &Bot, msg: &Message, url: &str) -> TgResult {
         Err(e) => {
             let _ = bot.delete_message(msg.chat.id, status.id).await;
             warn!("Telegram: скачивание не удалось: {e:#}");
-            let text = if format!("{e:#}").contains("yt-dlp не запущен") {
+            let err = format!("{e:#}");
+            let text = if err.contains("yt-dlp не запущен") {
                 "❌ yt-dlp недоступен, скачивание сейчас не работает."
+            } else if err.contains("Sign in to confirm") || err.contains("cookies") {
+                "❌ Площадка требует подтверждение или вход. Для YouTube это бывает на части IP; попробуй позже или другую ссылку."
             } else {
                 "❌ Не удалось скачать видео. Проверь ссылку или попробуй позже."
             };
