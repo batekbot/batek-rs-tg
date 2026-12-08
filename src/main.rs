@@ -9,6 +9,7 @@
 
 mod access;
 mod admin;
+mod download;
 mod keywords;
 mod memes;
 mod misc;

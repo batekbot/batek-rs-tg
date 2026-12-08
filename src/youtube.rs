@@ -270,7 +270,7 @@ pub fn spawn_refresh(cache: std::sync::Arc<YoutubeCache>) {
 /// Окружение для `yt-dlp`: процесс не должен видеть токен бота и прочие
 /// переменные. Оставляем только то, без чего не работает запуск сети,
 /// временных файлов и локали.
-fn ytdlp_env() -> [(&'static str, std::ffi::OsString); 4] {
+pub(crate) fn ytdlp_env() -> [(&'static str, std::ffi::OsString); 4] {
     fn or(key: &str, fallback: &str) -> std::ffi::OsString {
         std::env::var_os(key).unwrap_or_else(|| std::ffi::OsString::from(fallback))
     }

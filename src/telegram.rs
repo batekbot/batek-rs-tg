@@ -234,6 +234,7 @@ fn telegram_commands() -> Vec<BotCommand> {
         BotCommand::new("timur", "ЗАЧЕМ Я ПОМЕНЯЛ ЕЕ НА ЭТО НА ЧЕРНОБЕЛОЕ"),
         BotCommand::new("victorovich", "В СТАРОМ ПАРКЕ ПАХНЕТ ХВОЙНОЙ ТИШИНОЙ"),
         BotCommand::new("meme", "случайный мем из video/, fotos/ или music/"),
+        BotCommand::new("dl", "скачать видео по ссылке из TikTok или YouTube"),
         // /triggers здесь нет: отладочная команда, скрыта от списка,
         // работает только для пользователя из TG_DEBUG_USER_ID.
         BotCommand::new("batekfetch", "ЭЭЭФЕТЧИ"),
@@ -332,6 +333,14 @@ async fn on_message(bot: Bot, msg: Message, me: Me, data: TgData) -> TgResult {
 
     if let Some((command, args)) = parse_command(text, me.username()) {
         return handle_command(&bot, &msg, &data, &command, &args).await;
+    }
+
+    // Голая ссылка на поддерживаемое видео: скачиваем и отправляем как видео.
+    // Проверка до reply-to-bot: ссылка это явное действие, а не повод для
+    // стандартной реакции на реплай.
+    if let Some(url) = crate::download::extract_supported_url(text) {
+        download_url(&bot, &msg, url).await?;
+        return Ok(());
     }
 
     // Ответ на сообщение самого бота: короткая реакция, чтобы было видно, что
@@ -546,6 +555,7 @@ async fn handle_command(
         "timur" => video_choice(bot, msg, "t").await?,
         "victorovich" => video_choice(bot, msg, "v").await?,
         "meme" => meme_command(bot, chat, data, args).await?,
+        "dl" | "download" => download_command(bot, msg, args).await?,
         "admin" => admin::open(bot, msg, data).await?,
         "cancel" => {
             // Ожидание уже снято в on_message, ответ подтверждает действие.
@@ -1092,6 +1102,73 @@ async fn send_root_video(bot: &Bot, chat: ChatId, data: &TgData, filename: &str)
             .await;
     }
     Ok(())
+}
+
+async fn download_command(bot: &Bot, msg: &Message, args: &str) -> TgResult {
+    let url = args.trim();
+    if url.is_empty() {
+        bot.send_message(msg.chat.id, "Пришли ссылку: /dl https://...")
+            .reply_parameters(ReplyParameters::new(msg.id))
+            .await?;
+        return Ok(());
+    }
+    if !crate::download::is_supported_url(url) {
+        bot.send_message(
+            msg.chat.id,
+            "Поддерживаются только ссылки TikTok и YouTube (shorts, видео, live).",
+        )
+        .reply_parameters(ReplyParameters::new(msg.id))
+        .await?;
+        return Ok(());
+    }
+    download_url(bot, msg, url).await
+}
+
+async fn download_url(bot: &Bot, msg: &Message, url: &str) -> TgResult {
+    let status = bot
+        .send_message(msg.chat.id, "Скачиваю...")
+        .reply_parameters(ReplyParameters::new(msg.id))
+        .await?;
+    match crate::download::download_video(url).await {
+        Ok(dl) => {
+            let metadata = tokio::fs::metadata(&dl.path).await.ok();
+            let size = metadata.as_ref().map_or(0, |m| m.len());
+            if size > TELEGRAM_UPLOAD_LIMIT {
+                let _ = bot.delete_message(msg.chat.id, status.id).await;
+                bot.send_message(msg.chat.id, "❌ Файл больше 50 МБ, Telegram его не примет.")
+                    .reply_parameters(ReplyParameters::new(msg.id))
+                    .await?;
+                dl.cleanup().await;
+                return Ok(());
+            }
+            let result = bot
+                .send_video(msg.chat.id, InputFile::file(&dl.path))
+                .reply_parameters(ReplyParameters::new(msg.id))
+                .await;
+            let _ = bot.delete_message(msg.chat.id, status.id).await;
+            dl.cleanup().await;
+            if let Err(e) = result {
+                error!("Telegram: не удалось отправить скачанное видео: {e}");
+                bot.send_message(msg.chat.id, "❌ Не удалось отправить видео.")
+                    .reply_parameters(ReplyParameters::new(msg.id))
+                    .await?;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = bot.delete_message(msg.chat.id, status.id).await;
+            warn!("Telegram: скачивание не удалось: {e:#}");
+            let text = if format!("{e:#}").contains("yt-dlp не запущен") {
+                "❌ yt-dlp недоступен, скачивание сейчас не работает."
+            } else {
+                "❌ Не удалось скачать видео. Проверь ссылку или попробуй позже."
+            };
+            bot.send_message(msg.chat.id, text)
+                .reply_parameters(ReplyParameters::new(msg.id))
+                .await?;
+            Ok(())
+        }
+    }
 }
 
 /// Предел Bot API на число результатов в одном inline-ответе.
@@ -1701,6 +1778,10 @@ mod tests {
             parse_command("/MEME@BATEK_BOT", "batek_bot"),
             Some(("meme".to_string(), String::new()))
         );
+        assert_eq!(
+            parse_command("/dl https://youtu.be/dQw4w9WgXcQ", "batek_bot"),
+            Some(("dl".to_string(), "https://youtu.be/dQw4w9WgXcQ".to_string()))
+        );
         assert_eq!(parse_command("/meme@other_bot x", "batek_bot"), None);
         assert_eq!(parse_command("мем", "batek_bot"), None);
         assert_eq!(parse_command("/", "batek_bot"), None);
@@ -1735,7 +1816,7 @@ mod tests {
     fn command_list_has_all_commands_one_per_line() {
         let text = command_list_text();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 11, "ожидалось 11 команд, получено:\n{text}");
+        assert_eq!(lines.len(), 12, "ожидалось 12 команд, получено:\n{text}");
         // /triggers отладочная и в списке объявлена быть не должна.
         assert!(
             !text.contains("/triggers"),
@@ -1750,6 +1831,7 @@ mod tests {
             "timur",
             "victorovich",
             "meme",
+            "dl",
             "batekfetch",
             "bomjara",
             "roflvideo",
